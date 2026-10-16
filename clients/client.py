@@ -2,6 +2,7 @@ import logging
 from logger import Proc_Logger
 import socket
 import threading
+import datetime as dt
 import time
 import math
 import random
@@ -26,6 +27,8 @@ class Client:
     """One prototype peer, with a listener and a worker per connection."""
 
     def __init__(self, peer_id, host, port, has_file, config):
+        # this logs the inital connection messages
+        self.Logger = Proc_Logger()
         self.peer_id = peer_id
         self.host = host
         self.port = port
@@ -51,6 +54,8 @@ class Client:
         self._server = None
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
+
+        self.Logger.create_peer_log()
 
     def start(self):
         """Start listening and return so main can start the other peers."""
@@ -116,6 +121,7 @@ class Client:
 
     def handle_connection(self, conn, addr, initiated, expected_id):
         try:
+            # this logs the inital connection messages
             with conn:
                 #send handshake message
                 conn.sendall(build_handshake(self.peer_id))
@@ -126,18 +132,18 @@ class Client:
                 # validate
                 if expected_id is not None and other_id != expected_id:
                     raise ValueError(f"expected peer {expected_id}, got {other_id}")
-
-                # this logs the inital connection messages
-                Logger = Proc_Logger()
-                Logger.log_TCP_connection(time.time(), self.peer_id, other_id)
-
+                
                 # initialize this neighbors bitfield to nothing
                 self.neighbor_bitfields[other_id] = [False] * self.num_pieces
 
                 # log connection
                 if initiated:
+                    now = dt.datetime.now()
+                    self.Logger.log_TCP_connection(f"{now:%Y-%m-%d %H:%M:%S}", self.peer_id, other_id, to_or_from="to")
                     logging.info("Peer %s makes a connection to Peer %s.", self.peer_id, other_id)
                 else:
+                    now = dt.datetime.now()
+                    self.Logger.log_TCP_connection(f"{now:%Y-%m-%d %H:%M:%S}", self.peer_id, other_id, to_or_from="from")
                     logging.info("Peer %s is connected from Peer %s.", self.peer_id, other_id)
 
                 # send bitfield to other peer if self has any pieces
