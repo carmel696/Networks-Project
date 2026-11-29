@@ -29,6 +29,7 @@ HAVE = 4
 BITFIELD = 5
 REQUEST = 6
 PIECE = 7
+COMPLETE = 8
 
 
 @dataclass
@@ -69,6 +70,7 @@ class Client:
         self.bitfield = [has_file] * self.num_pieces
         self.piece_count = self.num_pieces if has_file else 0
         self.has_file = has_file
+        self.completed_peers = {peer_id} if has_file else set()
 
         self.neighbors = {}
         self.preferred_neighbors = set()
@@ -184,6 +186,8 @@ class Client:
                 name=f"peer-{self.peer_id}-writer-{other_id}",
             )
             writer.start()
+            if self.has_file:
+                neighbor.send(COMPLETE)
 
             logger.info("%s", message)
 
@@ -275,6 +279,11 @@ class Client:
             elif msg_type == PIECE:
                 self._receive_piece(other_id, neighbor, payload)
 
+            elif msg_type == COMPLETE:
+                if payload:
+                    raise ValueError("completion message must not have a payload")
+                self.completed_peers.add(other_id)
+
     def _read_index(self, payload):
         if len(payload) != 4:
             raise ValueError("piece index must be four bytes")
@@ -305,7 +314,10 @@ class Client:
 
         if self.piece_count == self.num_pieces:
             self.has_file = True
+            self.completed_peers.add(self.peer_id)
             self._log(f"Peer {self.peer_id} has downloaded the complete file.")
+            for connected_neighbor in self.neighbors.values():
+                connected_neighbor.send(COMPLETE)
 
         self._request_piece(neighbor)
 
@@ -360,7 +372,7 @@ class Client:
             previously_unchoked = self._unchoked_neighbors()
             self.preferred_neighbors = chosen
             self._send_choke_changes(previously_unchoked)
-            self._log(f"Peer {self.peer_id} has the preferred neighbors {','.join(str(p) for p in sorted(chosen))}")
+            self._log(f"Peer {self.peer_id} has the preferred neighbors {','.join(str(p) for p in sorted(chosen))}.")
 
     def _select_optimistic_neighbor(self):
         previously_unchoked = self._unchoked_neighbors()
@@ -392,12 +404,9 @@ class Client:
                     optimistic_at = now + optimistic_interval
 
     def has_confirmed_completion(self, peer_ids):
-        """Check our file and the availability announced by every other peer."""
+        """Check that every peer has announced completion of its file."""
         with self._lock:
-            return self.has_file and all(
-                peer_id in self.neighbors and all(self.neighbors[peer_id].bitfield)
-                for peer_id in peer_ids if peer_id != self.peer_id
-            )
+            return self.has_file and all(peer_id in self.completed_peers for peer_id in peer_ids)
 
     def stop(self):
         """Wake the listener, timer, and connection workers and wait for them."""
