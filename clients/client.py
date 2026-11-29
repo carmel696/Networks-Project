@@ -215,6 +215,11 @@ class Client:
                 writer.join()
             conn.close()
 
+    # helper to log messages to peer log file and output to console
+    def _log(self, message):
+        self.peer_log.append(message)
+        logger.info("%s", message)
+
     @staticmethod
     def _write_messages(conn, outgoing):
         # A single writer preserves protocol order without holding the peer lock during sendall.
@@ -238,27 +243,25 @@ class Client:
             elif msg_type == HAVE:
                 index = self._read_index(payload)
                 neighbor.bitfield[index] = True
-                logger.info("Peer %s received the 'have' message from %s for the piece %s.",
-                            self.peer_id, other_id, index)
+                self._log(f"Peer {self.peer_id} received the 'have' message from {other_id} for the piece {index}.")
                 self._update_interest(neighbor)
                 self._request_piece(neighbor)
 
             elif msg_type == INTERESTED or msg_type == NOT_INTERESTED:
                 neighbor.interested = msg_type == INTERESTED
                 interest = "interested" if neighbor.interested else "not interested"
-                logger.info("Peer %s received the '%s' message from %s.",
-                            self.peer_id, interest, other_id)
+                self._log(f"Peer {self.peer_id} received the '{interest}' message from {other_id}.")
 
             elif msg_type == CHOKE:
                 neighbor.unchoked_by = False
-                logger.info("Peer %s is choked by %s.", self.peer_id, other_id)
+                self._log(f"Peer {self.peer_id} is choked by {other_id}.")
                 if neighbor.requested_piece is not None:
                     neighbor.requested_piece = None
                     self._resume_waiting_downloads()
 
             elif msg_type == UNCHOKE:
                 neighbor.unchoked_by = True
-                logger.info("Peer %s is unchoked by %s.", self.peer_id, other_id)
+                self._log(f"Peer {self.peer_id} is unchoked by {other_id}.")
                 self._request_piece(neighbor)
 
             elif msg_type == REQUEST:
@@ -294,10 +297,7 @@ class Client:
         neighbor.downloaded_bytes += len(data)
         self.bitfield[index] = True
         self.piece_count += 1
-        logger.info(
-            "Peer %s has downloaded the piece %s from peer %s. Now the number of pieces it has is %s.",
-            self.peer_id, index, other_id, self.piece_count,
-        )
+        self._log(f"Peer {self.peer_id} has downloaded the piece {index} from {other_id}. Now the number of pieces it has is {self.piece_count}.")
 
         for connected_neighbor in self.neighbors.values():
             connected_neighbor.send(HAVE, payload[:4])
@@ -305,7 +305,7 @@ class Client:
 
         if self.piece_count == self.num_pieces:
             self.has_file = True
-            logger.info("Peer %s has downloaded the complete file.", self.peer_id)
+            self._log(f"Peer {self.peer_id} has downloaded the complete file.")
 
         self._request_piece(neighbor)
 
@@ -360,8 +360,7 @@ class Client:
             previously_unchoked = self._unchoked_neighbors()
             self.preferred_neighbors = chosen
             self._send_choke_changes(previously_unchoked)
-            logger.info("Peer %s has the preferred neighbors %s.",
-                        self.peer_id, ",".join(str(peer_id) for peer_id in sorted(chosen)))
+            self._log(f"Peer {self.peer_id} has the preferred neighbors {','.join(str(p) for p in sorted(chosen))}")
 
     def _select_optimistic_neighbor(self):
         previously_unchoked = self._unchoked_neighbors()
@@ -374,7 +373,7 @@ class Client:
             self.optimistic_neighbor = chosen
             self._send_choke_changes(previously_unchoked)
             if chosen is not None:
-                logger.info("Peer %s has the optimistically unchoked neighbor %s.", self.peer_id, chosen)
+                self._log(f"Peer {self.peer_id} has the optimistically unchoked neighbor {chosen}.")
 
     def _neighbor_selection_loop(self):
         preferred_interval = self.config["UnchokingInterval"]
