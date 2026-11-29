@@ -60,9 +60,9 @@ class Client:
         self.host = host
         self.port = port
         self.config = dict(config)
-        peer_dir = Path("proc_logging") / "peer_files" / f"peer_{peer_id}"
+        peer_dir = Path(f"peer_{peer_id}")
         self.file_path = peer_dir / config["FileName"]
-        self.peer_log = Proc_Logger(peer_dir / f"log_peer_{peer_id}.log")
+        self.peer_log = Proc_Logger(Path(f"log_peer_{peer_id}.log"))
         self.file_size = config["FileSize"]
         self.piece_size = config["PieceSize"]
         self.num_pieces = (self.file_size + self.piece_size - 1) // self.piece_size

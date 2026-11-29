@@ -1,5 +1,6 @@
 .DS_Store
-pycache/ *.pyc
-logging/peer_files/
-clients/__pycache__/*.pyc
-__pycache__/*.pyc
+__pycache__/
+*.pyc
+peer_*/
+log_peer_*.log
+proc_logging/
