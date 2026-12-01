@@ -1,11 +1,13 @@
 import logging
 import random
+import shutil
 import socket
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from queue import Queue
+from tempfile import TemporaryDirectory
 
 from logger import Proc_Logger
 
@@ -29,7 +31,6 @@ HAVE = 4
 BITFIELD = 5
 REQUEST = 6
 PIECE = 7
-COMPLETE = 8
 
 
 @dataclass
@@ -41,14 +42,21 @@ class Neighbor:
     unchoked_by: bool = False
     requested_piece: int | None = None
     downloaded_bytes: int = 0
+    sending_finished: bool = False
 
     def send(self, message_type, payload=b""):
-        self.outgoing.put(build_message(message_type, payload))
+        if not self.sending_finished:
+            self.outgoing.put(build_message(message_type, payload))
+
+    def finish_sending(self):
+        if not self.sending_finished:
+            self.sending_finished = True
+            self.outgoing.put(None)
 
 
-def shutdown_connection(conn):
+def shutdown_connection(conn, direction=socket.SHUT_RDWR):
     try:
-        conn.shutdown(socket.SHUT_RDWR)
+        conn.shutdown(direction)
     except OSError:
         pass
 
@@ -80,23 +88,41 @@ class Client:
         self.timer_thread = None
         self.connection_threads = []
         self.connection_error = None
-        self.connections = set()
+        self.connections = {}
         self._server = None
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
 
-    def start(self):
+    def _prepare_seed(self, config_dir):
+        source = self.file_path
+        if config_dir is not None and not source.exists():
+            bundled_seed = config_dir / str(self.peer_id) / self.config["FileName"]
+            if bundled_seed.is_file():
+                source = bundled_seed
+
+        if source.stat().st_size != self.file_size:
+            raise ValueError(f"{source} does not match the configured FileSize")
+        if source != self.file_path:
+            self.file_path.parent.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(dir=self.file_path.parent) as staging_dir:
+                staged_seed = Path(staging_dir) / self.file_path.name
+                shutil.copyfile(source, staged_seed)
+                staged_seed.replace(self.file_path)
+
+    def start(self, *, config_dir=None):
         """Prepare the file and start listening for other peers."""
         if self.listener_thread is not None or self._stop_event.is_set():
             raise RuntimeError("Create a new Client to start another listener")
 
         if self.has_file:
-            if self.file_path.stat().st_size != self.file_size:
-                raise ValueError(f"{self.file_path} does not match the configured FileSize")
+            self._prepare_seed(config_dir)
         else:
             self.file_path.parent.mkdir(parents=True, exist_ok=True)
             with self.file_path.open("wb") as file:
                 file.truncate(self.file_size)
+            if self.num_pieces == 0:
+                self.has_file = True
+                self.completed_peers.add(self.peer_id)
 
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
@@ -149,7 +175,7 @@ class Client:
                 args=(conn, addr, initiated, expected_id),
                 name=f"peer-{self.peer_id}-connection-{addr[0]}:{addr[1]}",
             )
-            self.connections.add(conn)
+            self.connections[conn] = None
             self.connection_threads.append(thread)
             thread.start()
 
@@ -163,6 +189,7 @@ class Client:
         other_id = None
         neighbor = None
         writer = None
+        drain_writer = False
         try:
             conn.sendall(build_handshake(self.peer_id))
             other_id = parse_handshake(recv_exact(conn, 32))
@@ -172,13 +199,16 @@ class Client:
             direction = "makes a connection to" if initiated else "is connected from"
             message = f"Peer {self.peer_id} {direction} Peer {other_id}."
             with self._lock:
+                if self._stop_event.is_set():
+                    return
                 if other_id in self.neighbors:
                     raise ValueError(f"duplicate connection to peer {other_id}")
                 self.peer_log.append(message)
                 neighbor = Neighbor([False] * self.num_pieces)
-                if self.piece_count:
+                if self.piece_count or self.has_file:
                     neighbor.send(BITFIELD, bitfield_to_bytes(self.bitfield))
                 self.neighbors[other_id] = neighbor
+                self.connections[conn] = neighbor
 
             writer = threading.Thread(
                 target=self._write_messages,
@@ -186,16 +216,15 @@ class Client:
                 name=f"peer-{self.peer_id}-writer-{other_id}",
             )
             writer.start()
-            if self.has_file:
-                neighbor.send(COMPLETE)
 
             logger.info("%s", message)
 
-            while not self._stop_event.is_set():
+            while True:
                 msg_type, payload = read_message(conn)
                 self.handle_message(msg_type, payload, other_id)
 
         except ConnectionError:
+            drain_writer = True
             logger.info("Peer %s disconnected from %s", self.peer_id, other_id)
         except FileNotFoundError:
             raise
@@ -204,20 +233,22 @@ class Client:
                 logger.exception("Peer %s connection to %s failed", self.peer_id, addr)
         finally:
             with self._lock:
-                self.connections.discard(conn)
                 if neighbor is not None:
                     del self.neighbors[other_id]
+                    neighbor.finish_sending()
                     self.preferred_neighbors.discard(other_id)
                     if self.optimistic_neighbor == other_id:
                         self.optimistic_neighbor = None
                     if neighbor.requested_piece is not None:
                         self._resume_waiting_downloads()
 
-            shutdown_connection(conn)
+            if not drain_writer:
+                shutdown_connection(conn)
             if writer is not None:
-                neighbor.outgoing.put(None)
                 writer.join()
             conn.close()
+            with self._lock:
+                self.connections.pop(conn, None)
 
     # helper to log messages to peer log file and output to console
     def _log(self, message):
@@ -232,6 +263,9 @@ class Client:
                 conn.sendall(message)
         except OSError:
             shutdown_connection(conn)
+        else:
+            # TCP sends EOF after the queued bytes while the reader can still receive.
+            shutdown_connection(conn, socket.SHUT_WR)
 
     def handle_message(self, msg_type, payload, other_id):
         with self._lock:
@@ -279,9 +313,7 @@ class Client:
             elif msg_type == PIECE:
                 self._receive_piece(other_id, neighbor, payload)
 
-            elif msg_type == COMPLETE:
-                if payload:
-                    raise ValueError("completion message must not have a payload")
+            if msg_type in (BITFIELD, HAVE) and all(neighbor.bitfield):
                 self.completed_peers.add(other_id)
 
     def _read_index(self, payload):
@@ -316,8 +348,6 @@ class Client:
             self.has_file = True
             self.completed_peers.add(self.peer_id)
             self._log(f"Peer {self.peer_id} has downloaded the complete file.")
-            for connected_neighbor in self.neighbors.values():
-                connected_neighbor.send(COMPLETE)
 
         self._request_piece(neighbor)
 
@@ -395,6 +425,8 @@ class Client:
         optimistic_at = now + optimistic_interval
         while not self._stop_event.wait(max(0, min(preferred_at, optimistic_at) - time.monotonic())):
             with self._lock:
+                if self._stop_event.is_set():
+                    return
                 now = time.monotonic()
                 if now >= preferred_at:
                     self._select_preferred_neighbors()
@@ -404,29 +436,40 @@ class Client:
                     optimistic_at = now + optimistic_interval
 
     def has_confirmed_completion(self, peer_ids):
-        """Check that every peer has announced completion of its file."""
+        """Check that every peer has advertised every piece of the file."""
         with self._lock:
             return self.has_file and all(peer_id in self.completed_peers for peer_id in peer_ids)
 
-    def stop(self):
-        """Wake the listener, timer, and connection workers and wait for them."""
-        self._stop_event.set()
+    def stop(self, *, graceful=False):
+        """Drain established connections after success, or close them immediately on error."""
+        with self._lock:
+            self._stop_event.set()
+            connections = list(self.connections)
+            threads = list(self.connection_threads)
+            abort = []
+            for conn, neighbor in self.connections.items():
+                if graceful and neighbor is not None:
+                    neighbor.finish_sending()
+                else:
+                    abort.append(conn)
+
         if self._server is not None:
             self._server.close()
 
-        with self._lock:
-            connections = list(self.connections)
-            threads = list(self.connection_threads)
-
-        for conn in connections:
+        for conn in abort:
             shutdown_connection(conn)
 
-        if self.listener_thread is not None:
-            self.listener_thread.join()
-        if self.timer_thread is not None:
-            self.timer_thread.join()
-        for thread in threads:
-            thread.join()
+        try:
+            if self.listener_thread is not None:
+                self.listener_thread.join()
+            if self.timer_thread is not None:
+                self.timer_thread.join()
+            for thread in threads:
+                thread.join()
+        except KeyboardInterrupt:
+            for conn in connections:
+                shutdown_connection(conn)
+            raise
 
     def _piece_length(self, index):
         return min(self.piece_size, self.file_size - index * self.piece_size)

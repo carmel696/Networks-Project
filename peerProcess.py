@@ -1,12 +1,11 @@
 import argparse
 import logging
 from pathlib import Path
-import shutil
 import sys
 import time
 
 from clients.client import Client
-from main import load_config
+from main import default_config_dir, load_config
 
 
 def main(argv=None):
@@ -15,7 +14,7 @@ def main(argv=None):
     parser.add_argument(
         "--config-dir",
         type=Path,
-        default=Path(__file__).resolve().parent / "project_config_file_small",
+        default=default_config_dir(),
     )
     parser.add_argument(
         "--local",
@@ -42,14 +41,10 @@ def main(argv=None):
     host = "127.0.0.1" if args.local else peer["host"]
     port = args.base_port + peer_index if args.local else peer["port"]
     client = Client(args.peer_id, host, port, peer["has_file"], config)
+    finished = False
 
     try:
-        client.file_path.parent.mkdir(parents=True, exist_ok=True)
-        if peer["has_file"]:
-            source = args.config_dir / str(args.peer_id) / config["FileName"]
-            shutil.copyfile(source, client.file_path)
-
-        client.start()
+        client.start(config_dir=args.config_dir)
         logging.info(
             "Peer %s is listening on %s:%s.",
             args.peer_id,
@@ -88,6 +83,8 @@ def main(argv=None):
         if client.connection_error is not None:
             raise client.connection_error
 
+        client.stop(graceful=True)
+        finished = True
         logging.info(
             "Peer %s confirmed that all peers have the complete file.",
             args.peer_id,
@@ -97,7 +94,8 @@ def main(argv=None):
         logging.info("Peer %s interrupted, stopping.", args.peer_id)
         return 130
     finally:
-        client.stop()
+        if not finished:
+            client.stop()
 
 
 if __name__ == "__main__":

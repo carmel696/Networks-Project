@@ -2,12 +2,18 @@
 
 import argparse
 import logging
-import shutil
 import sys
 import time
 from pathlib import Path
 
 from clients.client import Client
+
+
+def default_config_dir():
+    working_dir = Path.cwd()
+    if (working_dir / "Common.cfg").exists() or (working_dir / "PeerInfo.cfg").exists():
+        return working_dir
+    return Path(__file__).resolve().parent / "project_config_file_small"
 
 
 def load_config(config_dir):
@@ -37,7 +43,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--config-dir", type=Path,
-        default=Path(__file__).resolve().parent / "project_config_file_small",
+        default=default_config_dir(),
     )
     parser.add_argument(
         "--local", action="store_true",
@@ -50,6 +56,7 @@ def main():
     config, peers = load_config(args.config_dir)
     peer_ids = [peer["peer_id"] for peer in peers]
     clients = []
+    finished = False
 
     try:
         for index, peer in enumerate(peers):
@@ -58,12 +65,8 @@ def main():
             host = "127.0.0.1" if args.local else peer["host"]
             port = args.base_port + index if args.local else peer["port"]
             client = Client(peer_id, host, port, peer["has_file"], config)
-            client.file_path.parent.mkdir(parents=True, exist_ok=True)
-            if peer["has_file"]:
-                source = args.config_dir / str(peer_id) / config["FileName"]
-                shutil.copyfile(source, client.file_path)
             clients.append(client)
-            client.start()
+            client.start(config_dir=args.config_dir)
 
         # Every listener is ready before we establish the connections.
         # Each peer initiates only toward peers before it, avoiding duplicates.
@@ -81,12 +84,16 @@ def main():
                 break
             time.sleep(0.1)
         logging.info("All %s peers have confirmed the complete file. Shutting down.", len(clients))
+        for client in clients:
+            client.stop(graceful=True)
+        finished = True
 
     except KeyboardInterrupt:
         logging.info("Stopping peers.")
     finally:
-        for client in clients:
-            client.stop()
+        if not finished:
+            for client in clients:
+                client.stop()
     return 0
 
 
