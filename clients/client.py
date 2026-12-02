@@ -32,7 +32,7 @@ BITFIELD = 5
 REQUEST = 6
 PIECE = 7
 
-
+# Stores information about a connected peer
 @dataclass
 class Neighbor:
     bitfield: list[bool]
@@ -44,23 +44,25 @@ class Neighbor:
     downloaded_bytes: int = 0
     sending_finished: bool = False
 
+    # Add a message to the outgoing queue
     def send(self, message_type, payload=b""):
         if not self.sending_finished:
             self.outgoing.put(build_message(message_type, payload))
 
+    # Signal that no more messages will be sent
     def finish_sending(self):
         if not self.sending_finished:
             self.sending_finished = True
             self.outgoing.put(None)
 
-
+# close a socket connection
 def shutdown_connection(conn, direction=socket.SHUT_RDWR):
     try:
         conn.shutdown(direction)
     except OSError:
         pass
 
-
+# handles this peer's connections and file sharing
 class Client:
     """One peer, with a listener and a reader and writer per connection."""
 
@@ -75,15 +77,19 @@ class Client:
         self.file_size = config["FileSize"]
         self.piece_size = config["PieceSize"]
         self.num_pieces = (self.file_size + self.piece_size - 1) // self.piece_size
+        
+        # Track which pieces this peer has
         self.bitfield = [has_file] * self.num_pieces
         self.piece_count = self.num_pieces if has_file else 0
         self.has_file = has_file
         self.completed_peers = {peer_id} if has_file else set()
 
+        # Track connected and preferred neighbors
         self.neighbors = {}
         self.preferred_neighbors = set()
         self.optimistic_neighbor = None
 
+        # Manage threads and connections
         self.listener_thread = None
         self.timer_thread = None
         self.connection_threads = []
@@ -93,6 +99,7 @@ class Client:
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
 
+    # Find and prepare the original file if this peer starts with it
     def _prepare_seed(self, config_dir):
         source = self.file_path
         if config_dir is not None and not source.exists():
@@ -109,6 +116,7 @@ class Client:
                 shutil.copyfile(source, staged_seed)
                 staged_seed.replace(self.file_path)
 
+    # Set up the file and start listening for connections
     def start(self, *, config_dir=None):
         """Prepare the file and start listening for other peers."""
         if self.listener_thread is not None or self._stop_event.is_set():
@@ -117,6 +125,7 @@ class Client:
         if self.has_file:
             self._prepare_seed(config_dir)
         else:
+            # Create an empty file for peers that need to download it
             self.file_path.parent.mkdir(parents=True, exist_ok=True)
             with self.file_path.open("wb") as file:
                 file.truncate(self.file_size)
@@ -124,6 +133,7 @@ class Client:
                 self.has_file = True
                 self.completed_peers.add(self.peer_id)
 
+        # Create the server socket
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -137,6 +147,8 @@ class Client:
 
         self._server = server
         self.port = server.getsockname()[1]
+
+        # Start threads for accepting connections and selecting neighbors
         self.listener_thread = threading.Thread(
             target=self._accept_connections, name=f"peer-{self.peer_id}-listener"
         )
@@ -147,6 +159,7 @@ class Client:
         )
         self.timer_thread.start()
 
+    # Wait for other peers to connect
     def _accept_connections(self):
         while not self._stop_event.is_set():
             try:
@@ -159,11 +172,13 @@ class Client:
                 break
             self._start_connection(conn, addr, initiated=False, expected_id=None)
 
+    # Connect to another peer
     def connect(self, host, port, expected_id):
         conn = socket.create_connection((host, port), timeout=3)
         conn.settimeout(None)
         self._start_connection(conn, conn.getpeername(), initiated=True, expected_id=expected_id)
 
+    # Start a new thread to handle a connection
     def _start_connection(self, conn, addr, initiated, expected_id):
         with self._lock:
             if self._stop_event.is_set():
@@ -179,18 +194,21 @@ class Client:
             self.connection_threads.append(thread)
             thread.start()
 
+    # run the connection and catch file errors
     def _run_connection(self, conn, addr, initiated, expected_id):
         try:
             self.handle_connection(conn, addr, initiated, expected_id)
         except FileNotFoundError as error:
             self.connection_error = error
 
+    # Handle communication with a connected peer
     def handle_connection(self, conn, addr, initiated, expected_id):
         other_id = None
         neighbor = None
         writer = None
         drain_writer = False
         try:
+            # 3-way handshake 
             conn.sendall(build_handshake(self.peer_id))
             other_id = parse_handshake(recv_exact(conn, 32))
             if other_id == self.peer_id or (expected_id is not None and other_id != expected_id):
@@ -199,12 +217,18 @@ class Client:
             direction = "makes a connection to" if initiated else "is connected from"
             message = f"Peer {self.peer_id} {direction} Peer {other_id}."
             with self._lock:
+                # if user stops, stop the run
                 if self._stop_event.is_set():
                     return
+                # if that peer is already connected, raise error (no dup connections)
                 if other_id in self.neighbors:
                     raise ValueError(f"duplicate connection to peer {other_id}")
                 self.peer_log.append(message)
+
+                # initialize neighbor with none of the pieces 
                 neighbor = Neighbor([False] * self.num_pieces)
+
+                # if the peer has any of the file, send it's neighbors it's bitfield
                 if self.piece_count or self.has_file:
                     neighbor.send(BITFIELD, bitfield_to_bytes(self.bitfield))
                 self.neighbors[other_id] = neighbor
@@ -219,6 +243,7 @@ class Client:
 
             logger.info("%s", message)
 
+            # Keep receiving and handling messages until the connection closes
             while True:
                 msg_type, payload = read_message(conn)
                 self.handle_message(msg_type, payload, other_id)
@@ -232,6 +257,7 @@ class Client:
             if not self._stop_event.is_set():
                 logger.exception("Peer %s connection to %s failed", self.peer_id, addr)
         finally:
+            # Remove the neighbor and clean up its connection
             with self._lock:
                 if neighbor is not None:
                     del self.neighbors[other_id]
@@ -267,10 +293,12 @@ class Client:
             # TCP sends EOF after the queued bytes while the reader can still receive.
             shutdown_connection(conn, socket.SHUT_WR)
 
+    # Process messages received from another peer
     def handle_message(self, msg_type, payload, other_id):
         with self._lock:
             neighbor = self.neighbors[other_id]
 
+            # receive the neighbor's list of available pieces
             if msg_type == BITFIELD:
                 if len(payload) != (self.num_pieces + 7) // 8:
                     raise ValueError("invalid bitfield length")
@@ -278,6 +306,7 @@ class Client:
                 self._update_interest(neighbor)
                 self._request_piece(neighbor)
 
+            # neighbor expresses it has a new piece
             elif msg_type == HAVE:
                 index = self._read_index(payload)
                 neighbor.bitfield[index] = True
@@ -285,11 +314,13 @@ class Client:
                 self._update_interest(neighbor)
                 self._request_piece(neighbor)
 
+            # update whether the neighbor is interested in our pieces
             elif msg_type == INTERESTED or msg_type == NOT_INTERESTED:
                 neighbor.interested = msg_type == INTERESTED
                 interest = "interested" if neighbor.interested else "not interested"
                 self._log(f"Peer {self.peer_id} received the '{interest}' message from {other_id}.")
 
+            # handle being choked
             elif msg_type == CHOKE:
                 neighbor.unchoked_by = False
                 self._log(f"Peer {self.peer_id} is choked by {other_id}.")
@@ -297,6 +328,7 @@ class Client:
                     neighbor.requested_piece = None
                     self._resume_waiting_downloads()
 
+            # handle being unchoked
             elif msg_type == UNCHOKE:
                 neighbor.unchoked_by = True
                 self._log(f"Peer {self.peer_id} is unchoked by {other_id}.")
@@ -316,6 +348,7 @@ class Client:
             if msg_type in (BITFIELD, HAVE) and all(neighbor.bitfield):
                 self.completed_peers.add(other_id)
 
+    # Convert and validate a piece index
     def _read_index(self, payload):
         if len(payload) != 4:
             raise ValueError("piece index must be four bytes")
